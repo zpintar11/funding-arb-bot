@@ -1,0 +1,15 @@
+# Runtime state & logs
+funding_arb_state.json
+*.tmp
+*.log
+
+# Python cache & virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secrets & IDE
+.env
+.vscode/
+.idea/
