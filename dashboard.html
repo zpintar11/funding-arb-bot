@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Funding Arb Bot — Delta-Neutral Scanner & DRY Simulator</title>
+  <style>
+    :root {
+      --bg: #0b1120;
+      --card: #111827;
+      --border: #1f2937;
+      --fg: #f3f4f6;
+      --muted: #9ca3af;
+      --green: #34d399;
+      --red: #f87171;
+      --blue: #60a5fa;
+      --amber: #fbbf24;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--fg);
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; }
+    h1 { margin: 0; font-size: 20px; }
+    .sub { color: var(--muted); font-size: 13px; }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    button {
+      background: #1f2937; color: var(--fg); border: 1px solid #374151;
+      padding: 7px 13px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 500;
+    }
+    button:hover { background: #374151; }
+    button.primary { background: #2563eb; border-color: #3b82f6; }
+    button.primary:hover { background: #1d4ed8; }
+    button.danger { background: #7f1d1d; border-color: #991b1b; }
+    button.sm { padding: 4px 9px; font-size: 12px; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 12px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px 16px;
+    }
+    .kpi-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+    .kpi-val { font-size: 22px; font-weight: 700; margin-top: 4px; }
+    .pos { color: var(--green); }
+    .neg { color: var(--red); }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px;
+      background: #1e293b; color: var(--blue); border: 1px solid #334155;
+    }
+    h2 { margin: 0 0 10px 0; font-size: 15px; display: flex; justify-content: space-between; align-items: center; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border); white-space: nowrap; }
+    th { color: var(--muted); font-weight: 600; font-size: 12px; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; }
+    .toast { font-size: 13px; color: var(--amber); min-height: 18px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <div>
+        <h1>Funding Arb Bot <span class="badge" id="modeBadge">DRY</span></h1>
+        <div class="sub">Hyperliquid + Binance Delta-Neutral Simulator &amp; 6-Exchange Scanner · <span id="lastUpd">Loading...</span></div>
+      </div>
+      <div class="actions">
+        <button class="primary" onclick="scanNow()">Scan Now</button>
+        <button id="autoBtn" onclick="toggleAuto()">AUTO: ON</button>
+        <button class="danger" onclick="resetBot()">Reset DRY</button>
+      </div>
+    </header>
+
+    <div class="toast" id="toast"></div>
+
+    <div class="kpis">
+      <div class="card"><div class="kpi-label">Equity</div><div class="kpi-val" id="kEq">-</div></div>
+      <div class="card"><div class="kpi-label">Net PnL</div><div class="kpi-val" id="kPnl">-</div></div>
+      <div class="card"><div class="kpi-label">Est. Portfolio APY</div><div class="kpi-val" id="kApy">-</div></div>
+      <div class="card"><div class="kpi-label">Cash / Deployed</div><div class="kpi-val" id="kCash">-</div></div>
+      <div class="card"><div class="kpi-label">Funding Earned</div><div class="kpi-val pos" id="kFund">-</div></div>
+      <div class="card"><div class="kpi-label">Open Slots</div><div class="kpi-val" id="kSlots">-</div></div>
+    </div>
+
+    <div class="card">
+      <h2>Open Positions <span class="sub" id="openSub"></span></h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Coin</th><th>Strategy</th><th class="num">Notional</th><th class="num">Cur Net APY</th>
+              <th class="num">Funding</th><th class="num">Net After Fees</th><th class="num">Hold</th><th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="posBody"><tr><td colspan="8" class="sub">No open positions</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Top Hyperliquid + Binance Opportunities <span class="sub">Vol ≥ $10M · OI ≥ $2M</span></h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Coin</th><th>Best Strategy</th><th class="num">Net APY</th><th class="num">HL APY</th>
+              <th class="num">Binance APY</th><th class="num">24h Vol</th><th class="num">OI</th><th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="mktBody"><tr><td colspan="8" class="sub">Scanning...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>6-Exchange Cross-Exchange Funding Spreads <span class="sub">HL · Binance · Bybit · Gate · Bitget · MEXC</span></h2>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Coin</th><th class="num">8h Spread</th><th class="num">Est. APY</th>
+              <th>Long Exchange</th><th>Short Exchange</th><th class="num">Basis</th><th class="num">Exchanges</th>
+            </tr>
+          </thead>
+          <tbody id="xexBody"><tr><td colspan="7" class="sub">Loading...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    let autoEnabled = true;
+    const $ = id => document.getElementById(id);
+    const fmt = (n, d=2) => (n == null || isNaN(n)) ? 'n/a' : Number(n).toFixed(d);
+    const sign = (n, d=2, suf='') => (n == null || isNaN(n)) ? 'n/a' : `${n >= 0 ? '+' : ''}${Number(n).toFixed(d)}${suf}`;
+
+    function notify(msg) {
+      $('toast').textContent = msg || '';
+      if (msg) setTimeout(() => { if ($('toast').textContent === msg) $('toast').textContent = ''; }, 5000);
+    }
+
+    async function loadState() {
+      try {
+        const res = await fetch('/api/state');
+        const d = await res.json();
+        render(d);
+      } catch (e) {
+        notify('Failed to load state: ' + e.message);
+      }
+    }
+
+    function render(d) {
+      autoEnabled = !!d.auto_enabled;
+      $('modeBadge').textContent = d.mode || 'DRY';
+      $('lastUpd').textContent = d.last_update_iso ? `Updated ${d.last_update_iso}` : 'Waiting for first scan...';
+      $('autoBtn').textContent = `AUTO: ${autoEnabled ? 'ON' : 'OFF'}`;
+
+      $('kEq').textContent = `$${fmt(d.equity_usd)}`;
+      $('kPnl').textContent = `${sign(d.net_pnl_usd, 2, '$')} (${sign(d.return_pct, 2, '%')})`;
+      $('kPnl').className = 'kpi-val ' + (d.net_pnl_usd >= 0 ? 'pos' : 'neg');
+      $('kApy').textContent = `${fmt(d.est_portfolio_apy_pct, 1)}%`;
+      $('kCash').textContent = `$${fmt(d.cash_usd, 0)} / $${fmt(d.deployed_usd, 0)}`;
+      $('kFund').textContent = `$${fmt(d.total_funding_usd, 4)}`;
+      $('kSlots').textContent = `${d.open_count} / ${d.max_slots}`;
+
+      const pos = d.positions || [];
+      $('openSub').textContent = `${pos.length} active`;
+      $('posBody').innerHTML = pos.length ? pos.map(p => `
+        <tr>
+          <td><strong>${p.coin}</strong></td>
+          <td>${p.strategy_label || p.strategy}</td>
+          <td class="num">$${fmt(p.notional_usd, 0)}</td>
+          <td class="num ${p.cur_apy_pct >= 0 ? 'pos' : 'neg'}">${sign(p.cur_apy_pct, 1, '%')}</td>
+          <td class="num ${p.funding_earned_usd >= 0 ? 'pos' : 'neg'}">${sign(p.funding_earned_usd, 4, '$')}</td>
+          <td class="num ${p.net_after_fees_usd >= 0 ? 'pos' : 'neg'}">${sign(p.net_after_fees_usd, 4, '$')}</td>
+          <td class="num">${fmt(p.hold_hours, 1)}h</td>
+          <td><button class="sm danger" onclick="closePos('${p.coin}')">Close</button></td>
+        </tr>
+      `).join('') : '<tr><td colspan="8" class="sub">No open positions</td></tr>';
+
+      const mkts = d.market_rates || [];
+      $('mktBody').innerHTML = mkts.length ? mkts.map(r => `
+        <tr>
+          <td><strong>${r.coin}</strong></td>
+          <td>${r.strategy_label}</td>
+          <td class="num ${r.apy_pct >= 0 ? 'pos' : 'neg'}"><strong>${sign(r.apy_pct, 1, '%')}</strong></td>
+          <td class="num">${sign(r.hl_apy_pct, 1, '%')}</td>
+          <td class="num">${r.bin_apy_pct != null ? sign(r.bin_apy_pct, 1, '%') : 'n/a'}</td>
+          <td class="num">$${fmt(r.vol_24h_m, 1)}M</td>
+          <td class="num">$${fmt(r.oi_m, 1)}M</td>
+          <td><button class="sm" onclick="openPos('${r.coin}')">Open $100</button></td>
+        </tr>
+      `).join('') : '<tr><td colspan="8" class="sub">No data yet — click Scan Now</td></tr>';
+
+      const xex = d.xexch_scanner || [];
+      $('xexBody').innerHTML = xex.length ? xex.map(x => `
+        <tr>
+          <td><strong>${x.coin}</strong></td>
+          <td class="num pos"><strong>${sign(x.spread_8h_pct, 4, '%')}</strong></td>
+          <td class="num pos">${sign(x.est_apy_pct, 1, '%')}</td>
+          <td>${x.long_ex} (${sign(x.long_rate_8h, 3, '%')})</td>
+          <td>${x.short_ex} (${sign(x.short_rate_8h, 3, '%')})</td>
+          <td class="num">${sign(x.basis_pct, 2, '%')}</td>
+          <td class="num">${x.exchanges_n}</td>
+        </tr>
+      `).join('') : '<tr><td colspan="7" class="sub">No cross-exchange spreads loaded yet</td></tr>';
+    }
+
+    async function post(url, body = {}) {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(body),
+      });
+      return res.json();
+    }
+
+    async function scanNow() {
+      notify('Scanning exchanges...');
+      const d = await post('/api/scan');
+      render(d);
+      notify('Scan complete.');
+    }
+
+    async function openPos(coin) {
+      const r = await post('/api/open', {coin});
+      notify(r.message || r.error);
+      loadState();
+    }
+
+    async function closePos(coin) {
+      const r = await post('/api/close', {coin});
+      notify(r.message || r.error);
+      loadState();
+    }
+
+    async function toggleAuto() {
+      const r = await post('/api/auto', {enabled: !autoEnabled});
+      notify(`AUTO mode ${r.auto_enabled ? 'enabled' : 'disabled'}`);
+      loadState();
+    }
+
+    async function resetBot() {
+      if (!confirm('Reset virtual DRY portfolio back to $1,000?')) return;
+      notify('Resetting...');
+      const d = await post('/api/reset');
+      render(d);
+      notify('Portfolio reset.');
+    }
+
+    loadState();
+    setInterval(loadState, 30000);
+  </script>
+</body>
+</html>
