@@ -92,11 +92,11 @@
         <table>
           <thead>
             <tr>
-              <th>Coin</th><th>Strategy</th><th class="num">Notional</th><th class="num">Cur Net APY</th>
-              <th class="num">Funding</th><th class="num">Net After Fees</th><th class="num">Hold</th><th>Action</th>
+              <th>Coin</th><th>Strategy</th><th class="num">Capital (Ntl)</th><th class="num">Cur Net APY</th>
+              <th class="num">Funding</th><th class="num">Basis PnL</th><th class="num">Net After Fees</th><th class="num">Hold</th><th>Action</th>
             </tr>
           </thead>
-          <tbody id="posBody"><tr><td colspan="8" class="sub">No open positions</td></tr></tbody>
+          <tbody id="posBody"><tr><td colspan="9" class="sub">No open positions</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -108,10 +108,10 @@
           <thead>
             <tr>
               <th>Coin</th><th>Best Strategy</th><th class="num">Net APY</th><th class="num">HL APY</th>
-              <th class="num">Binance APY</th><th class="num">24h Vol</th><th class="num">OI</th><th>Action</th>
+              <th class="num">Binance APY</th><th class="num">Basis</th><th class="num">24h Vol</th><th class="num">OI</th><th>Action</th>
             </tr>
           </thead>
-          <tbody id="mktBody"><tr><td colspan="8" class="sub">Scanning...</td></tr></tbody>
+          <tbody id="mktBody"><tr><td colspan="9" class="sub">Scanning...</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -173,14 +173,15 @@
         <tr>
           <td><strong>${p.coin}</strong></td>
           <td>${p.strategy_label || p.strategy}</td>
-          <td class="num">$${fmt(p.notional_usd, 0)}</td>
+          <td class="num">$${fmt(p.capital_usd ?? p.notional_usd, 0)} <span class="sub">($${fmt(p.notional_usd, 0)})</span></td>
           <td class="num ${p.cur_apy_pct >= 0 ? 'pos' : 'neg'}">${sign(p.cur_apy_pct, 1, '%')}</td>
           <td class="num ${p.funding_earned_usd >= 0 ? 'pos' : 'neg'}">${sign(p.funding_earned_usd, 4, '$')}</td>
+          <td class="num ${(p.basis_pnl_usd || 0) >= 0 ? 'pos' : 'neg'}">${sign(p.basis_pnl_usd || 0, 4, '$')}</td>
           <td class="num ${p.net_after_fees_usd >= 0 ? 'pos' : 'neg'}">${sign(p.net_after_fees_usd, 4, '$')}</td>
           <td class="num">${fmt(p.hold_hours, 1)}h</td>
           <td><button class="sm danger" onclick="closePos('${p.coin}')">Close</button></td>
         </tr>
-      `).join('') : '<tr><td colspan="8" class="sub">No open positions</td></tr>';
+      `).join('') : '<tr><td colspan="9" class="sub">No open positions</td></tr>';
 
       const mkts = d.market_rates || [];
       $('mktBody').innerHTML = mkts.length ? mkts.map(r => `
@@ -190,11 +191,12 @@
           <td class="num ${r.apy_pct >= 0 ? 'pos' : 'neg'}"><strong>${sign(r.apy_pct, 1, '%')}</strong></td>
           <td class="num">${sign(r.hl_apy_pct, 1, '%')}</td>
           <td class="num">${r.bin_apy_pct != null ? sign(r.bin_apy_pct, 1, '%') : 'n/a'}</td>
+          <td class="num">${String(r.strategy || '').startsWith('XEXCH') ? sign(r.basis_pct, 2, '%') : 'n/a'}</td>
           <td class="num">$${fmt(r.vol_24h_m, 1)}M</td>
           <td class="num">$${fmt(r.oi_m, 1)}M</td>
           <td><button class="sm" onclick="openPos('${r.coin}')">Open $100</button></td>
         </tr>
-      `).join('') : '<tr><td colspan="8" class="sub">No data yet — click Scan Now</td></tr>';
+      `).join('') : '<tr><td colspan="9" class="sub">No data yet — click Scan Now</td></tr>';
 
       const xex = d.xexch_scanner || [];
       $('xexBody').innerHTML = xex.length ? xex.map(x => `
