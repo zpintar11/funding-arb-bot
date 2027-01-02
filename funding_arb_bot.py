@@ -67,8 +67,19 @@ REPEAT_LOSS_COOLDOWN_HOURS = 72.0  # 72h cooldown after 2 consecutive losses on 
 
 FEE_SIDE_PCT = 0.0007            # 0.07% per side single-venue (0.14% RT)
 FEE_SIDE_XEXCH_PCT = 0.0011      # 0.11% per side cross-exchange HL+Binance (0.22% RT)
+PERP_LEVERAGE = 2.0              # Conservative 2x leverage on perp legs (50% margin per perp leg)
+MAX_ADVERSE_BASIS_PCT = -0.35    # Skip XEXCH auto-entry if entry basis is worse than -0.35%
 BORROW_SPOT_APY_PCT = 8.0        # Realistic margin borrow cost for REVERSE_SPOT
 IDLE_USDY_APY = 0.045            # 4.5% APY on idle cash
+
+# Hyperliquid spot token aliases -> perp coin names (e.g. Unit wrapped spot assets)
+_HL_SPOT_ALIAS_MAP = {
+    "UBTC": "BTC",
+    "UETH": "ETH",
+    "USOL": "SOL",
+    "UFART": "FARTCOIN",
+    "UPUMP": "PUMP",
+}
 
 # Hyperliquid k-prefixed meme coins -> Binance 1000-prefixed USDT perps
 _HL_TO_BINANCE_MAP = {
@@ -89,6 +100,7 @@ _LAST_SCAN_TS = 0.0
 _LAST_ERROR = ""
 _STATE_CACHE: Optional[Dict[str, Any]] = None
 _BIN_INTERVAL_CACHE: Dict[str, Any] = {"ts": 0.0, "map": {}}
+_HL_SPOT_CACHE: Dict[str, Any] = {"ts": 0.0, "coins": None}
 
 
 def _now_iso() -> str:
@@ -182,10 +194,42 @@ def _fetch_binance_intervals() -> Dict[str, float]:
     return _BIN_INTERVAL_CACHE["map"]
 
 
-def _fetch_binance_rates() -> Dict[str, Tuple[float, float]]:
-    """Return symbol -> (funding_1h_decimal, apy_pct) for Binance USD-M Futures."""
+def _fetch_hl_spot_coins() -> Optional[set]:
+    """Fetch set of coins with an active Hyperliquid Spot market (cached 6h)."""
+    now = time.time()
+    if _HL_SPOT_CACHE["coins"] is not None and (now - float(_HL_SPOT_CACHE["ts"])) < 21600.0:
+        return _HL_SPOT_CACHE["coins"]
+    try:
+        payload = json.dumps({"type": "spotMeta"}).encode("utf-8")
+        req = urllib.request.Request(
+            HL_INFO_URL,
+            data=payload,
+            headers={"Content-Type": "application/json", "User-Agent": "FundingArbBot/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tokens = (data or {}).get("tokens") or []
+        coins = set()
+        for t in tokens:
+            name = str((t or {}).get("name") or "").strip().upper()
+            if not name:
+                continue
+            coins.add(name)
+            if name in _HL_SPOT_ALIAS_MAP:
+                coins.add(_HL_SPOT_ALIAS_MAP[name])
+        if coins:
+            _HL_SPOT_CACHE["ts"] = now
+            _HL_SPOT_CACHE["coins"] = coins
+            return coins
+    except Exception as exc:
+        logging.debug("hl spotMeta err: %s", exc)
+    return _HL_SPOT_CACHE["coins"]
+
+
+def _fetch_binance_rates() -> Dict[str, Tuple[float, float, float]]:
+    """Return symbol -> (funding_1h_decimal, apy_pct, mark_price) for Binance USD-M Futures."""
     intervals = _fetch_binance_intervals()
-    out: Dict[str, Tuple[float, float]] = {}
+    out: Dict[str, Tuple[float, float, float]] = {}
     try:
         req = urllib.request.Request(
             BINANCE_PREMIUM_URL,
@@ -200,71 +244,127 @@ def _fetch_binance_rates() -> Dict[str, Tuple[float, float]]:
                     continue
                 try:
                     rate_interval = float(it.get("lastFundingRate") or 0.0)
+                    mark_px = float(it.get("markPrice") or 0.0)
                 except Exception:
                     continue
                 ih = float(intervals.get(sym, 8.0))
                 f_1h = rate_interval / max(1.0, ih)
                 apy = f_1h * 24.0 * 365.0 * 100.0
-                out[sym] = (f_1h, round(apy, 2))
+                out[sym] = (f_1h, round(apy, 2), mark_px)
     except Exception as exc:
         logging.warning("binance premiumIndex err: %s", exc)
     return out
 
 
-def _eval_best_strategy(hl_1h: float, bin_1h: Optional[float]) -> Dict[str, Any]:
-    """Compare all realistic delta-neutral strategies for a coin and pick the best Net APY."""
+def _is_xexch(strategy: str) -> bool:
+    return str(strategy or "").upper() in ("XEXCH_LONG_HL", "XEXCH_SHORT_HL")
+
+
+def _capital_multiplier(strategy: str) -> float:
+    """Capital required per $1 of per-leg notional (accounts for both legs of a delta-neutral trade)."""
+    perp_margin = 1.0 / max(1.0, PERP_LEVERAGE)
+    if _is_xexch(strategy):
+        return round(2.0 * perp_margin, 4)      # 2 perp legs (e.g. 2x each => 1.0x total capital)
+    return round(1.0 + perp_margin, 4)          # 1x spot + perp leg (e.g. 2x perp => 1.5x total capital)
+
+
+def _calc_xexch_basis_pct(strategy: str, hl_px: float, bin_px: Optional[float]) -> float:
+    """Return favorable entry/live basis (%) for XEXCH: positive = selling higher venue, buying lower venue."""
+    if not bin_px or bin_px <= 0 or hl_px <= 0:
+        return 0.0
+    s = str(strategy or "").upper()
+    if s == "XEXCH_LONG_HL":
+        return round(((bin_px - hl_px) / hl_px) * 100.0, 3)
+    if s == "XEXCH_SHORT_HL":
+        return round(((hl_px - bin_px) / bin_px) * 100.0, 3)
+    return 0.0
+
+
+def _eval_best_strategy(
+    hl_1h: float,
+    bin_1h: Optional[float],
+    hl_px: float = 0.0,
+    bin_px: Optional[float] = None,
+    has_hl_spot: bool = True,
+) -> Dict[str, Any]:
+    """Compare all realistic delta-neutral strategies for a coin and pick the best capital-adjusted Net APY."""
     hl_apy = hl_1h * 24.0 * 365.0 * 100.0
     borrow_1h = (BORROW_SPOT_APY_PCT / 100.0) / 8760.0
 
     candidates: List[Dict[str, Any]] = []
 
-    # 1. Classic: Long Spot + Short HL Perp (zero borrow)
-    candidates.append({
-        "strategy": "SHORT_PERP",
-        "strategy_label": "Short HL + Long Spot",
-        "net_1h": hl_1h,
-        "net_apy_pct": round(hl_apy, 2),
-        "fee_side_pct": FEE_SIDE_PCT,
-    })
+    if has_hl_spot:
+        spot_mult = _capital_multiplier("SHORT_PERP")
+        # 1. Classic: Long Spot + Short HL Perp (zero borrow)
+        candidates.append({
+            "strategy": "SHORT_PERP",
+            "strategy_label": "Short HL + Long Spot",
+            "net_1h": hl_1h,
+            "raw_apy_pct": round(hl_apy, 2),
+            "net_apy_pct": round(hl_apy / spot_mult, 2),
+            "fee_side_pct": FEE_SIDE_PCT,
+            "basis_pct": 0.0,
+        })
 
-    # 2. Reverse Spot: Short Spot (8% borrow) + Long HL Perp (monetizes negative HL funding)
-    rev_1h = (-hl_1h) - borrow_1h
-    candidates.append({
-        "strategy": "REVERSE_SPOT",
-        "strategy_label": f"Long HL + Short Spot (-{BORROW_SPOT_APY_PCT:.0f}% borrow)",
-        "net_1h": rev_1h,
-        "net_apy_pct": round(rev_1h * 8760.0 * 100.0, 2),
-        "fee_side_pct": FEE_SIDE_PCT,
-    })
+        # 2. Reverse Spot: Short Spot (8% borrow) + Long HL Perp (monetizes negative HL funding)
+        rev_1h = (-hl_1h) - borrow_1h
+        rev_raw = rev_1h * 8760.0 * 100.0
+        candidates.append({
+            "strategy": "REVERSE_SPOT",
+            "strategy_label": f"Long HL + Short Spot (-{BORROW_SPOT_APY_PCT:.0f}% borrow)",
+            "net_1h": rev_1h,
+            "raw_apy_pct": round(rev_raw, 2),
+            "net_apy_pct": round(rev_raw / spot_mult, 2),
+            "fee_side_pct": FEE_SIDE_PCT,
+            "basis_pct": 0.0,
+        })
 
     # 3. Cross-Exchange HL <-> Binance (zero borrow cost)
     if bin_1h is not None:
+        x_mult = _capital_multiplier("XEXCH_LONG_HL")
         # 3a. Long HL Perp + Short Binance Perp
         x_long_hl_1h = (-hl_1h) + bin_1h
+        x_long_raw = x_long_hl_1h * 8760.0 * 100.0
         candidates.append({
             "strategy": "XEXCH_LONG_HL",
             "strategy_label": "Long HL + Short Binance",
             "net_1h": x_long_hl_1h,
-            "net_apy_pct": round(x_long_hl_1h * 8760.0 * 100.0, 2),
+            "raw_apy_pct": round(x_long_raw, 2),
+            "net_apy_pct": round(x_long_raw / x_mult, 2),
             "fee_side_pct": FEE_SIDE_XEXCH_PCT,
+            "basis_pct": _calc_xexch_basis_pct("XEXCH_LONG_HL", hl_px, bin_px),
         })
         # 3b. Short HL Perp + Long Binance Perp
         x_short_hl_1h = hl_1h - bin_1h
+        x_short_raw = x_short_hl_1h * 8760.0 * 100.0
         candidates.append({
             "strategy": "XEXCH_SHORT_HL",
             "strategy_label": "Short HL + Long Binance",
             "net_1h": x_short_hl_1h,
-            "net_apy_pct": round(x_short_hl_1h * 8760.0 * 100.0, 2),
+            "raw_apy_pct": round(x_short_raw, 2),
+            "net_apy_pct": round(x_short_raw / x_mult, 2),
             "fee_side_pct": FEE_SIDE_XEXCH_PCT,
+            "basis_pct": _calc_xexch_basis_pct("XEXCH_SHORT_HL", hl_px, bin_px),
         })
 
-    # Prefer highest Net APY; tie-break in favor of lower fee single-venue SHORT_PERP
+    if not candidates:
+        return {
+            "strategy": "NO_HEDGE",
+            "strategy_label": "No Spot/Binance Hedge",
+            "net_1h": 0.0,
+            "raw_apy_pct": 0.0,
+            "net_apy_pct": 0.0,
+            "fee_side_pct": FEE_SIDE_PCT,
+            "basis_pct": 0.0,
+        }
+
+    # Prefer highest capital-adjusted Net APY; tie-break in favor of lower fee single-venue SHORT_PERP
     candidates.sort(key=lambda x: (x["net_apy_pct"], -x["fee_side_pct"]), reverse=True)
     return candidates[0]
 
 
 def _position_live_rate(pos: Dict[str, Any], row: Optional[Dict[str, Any]]) -> Tuple[float, float]:
-    """Return (net_1h_decimal, net_apy_pct) for an open position based on its locked strategy."""
+    """Return (net_1h_decimal, capital_adjusted_net_apy_pct) for an open position based on its locked strategy."""
     strat = str(pos.get("strategy") or "SHORT_PERP")
     borrow_1h = (BORROW_SPOT_APY_PCT / 100.0) / 8760.0
     if not row:
@@ -280,7 +380,19 @@ def _position_live_rate(pos: Dict[str, Any], row: Optional[Dict[str, Any]]) -> T
         net_1h = hl_1h - float(bin_1h or 0.0)
     else:
         net_1h = hl_1h
-    return net_1h, round(net_1h * 8760.0 * 100.0, 2)
+    mult = _capital_multiplier(strat)
+    return net_1h, round((net_1h * 8760.0 * 100.0) / mult, 2)
+
+
+def _position_basis_pnl(pos: Dict[str, Any]) -> float:
+    """Unrealized/realized price basis PnL ($) for cross-exchange positions."""
+    strat = str(pos.get("strategy") or "SHORT_PERP")
+    if not _is_xexch(strat):
+        return 0.0
+    notional = float(pos.get("notional_usd") or 0.0)
+    entry_b = float(pos.get("entry_basis_pct") or 0.0)
+    cur_b = float(pos.get("cur_basis_pct") or 0.0)
+    return round(notional * ((entry_b - cur_b) / 100.0), 4)
 
 
 def _fetch_hl_rates() -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
@@ -296,6 +408,7 @@ def _fetch_hl_rates() -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
         raise ValueError("Unexpected Hyperliquid response")
 
     bin_rates = _fetch_binance_rates()
+    hl_spot_coins = _fetch_hl_spot_coins()
     universe = (data[0] or {}).get("universe") or []
     ctxs = data[1] or []
     rows: List[Dict[str, Any]] = []
@@ -320,26 +433,39 @@ def _fetch_hl_rates() -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
         bin_entry = bin_rates.get(bin_sym)
         bin_1h = bin_entry[0] if bin_entry else None
         bin_apy = bin_entry[1] if bin_entry else None
+        bin_px = bin_entry[2] if bin_entry else None
+        # Normalize 1000-prefixed Binance price to HL k-prefixed price (both are 1000x unit price)
+        has_hl_spot = True if hl_spot_coins is None else (coin in hl_spot_coins)
 
-        best = _eval_best_strategy(funding_1h, bin_1h)
+        best = _eval_best_strategy(
+            funding_1h,
+            bin_1h,
+            hl_px=mark_px,
+            bin_px=bin_px,
+            has_hl_spot=has_hl_spot,
+        )
         rec = {
             "coin": coin,
             "mark_px": round(mark_px, 6 if mark_px < 1 else 4),
+            "bin_px": round(bin_px, 6 if bin_px < 1 else 4) if bin_px else None,
             "funding_1h_pct": round(funding_1h * 100.0, 5),
             "funding_1h": funding_1h,
             "hl_apy_pct": hl_apy,
             "bin_apy_pct": bin_apy,
             "bin_funding_1h": bin_1h,
+            "has_hl_spot": has_hl_spot,
             "strategy": best["strategy"],
             "strategy_label": best["strategy_label"],
             "fee_side_pct": best["fee_side_pct"],
+            "basis_pct": best["basis_pct"],
+            "raw_apy_pct": best["raw_apy_pct"],
             "apy_pct": best["net_apy_pct"],
             "net_1h": best["net_1h"],
             "vol_24h_m": round(vol_24h / 1e6, 1),
             "oi_m": round(oi_usd / 1e6, 1),
         }
         all_by_coin[coin] = rec
-        if vol_24h >= MIN_VOL_24H_USD and oi_usd >= MIN_OI_USD:
+        if vol_24h >= MIN_VOL_24H_USD and oi_usd >= MIN_OI_USD and best["strategy"] != "NO_HEDGE":
             rows.append(rec)
     rows.sort(key=lambda r: (-r["apy_pct"], -r["vol_24h_m"]))
     return rows, all_by_coin
@@ -348,7 +474,8 @@ def _fetch_hl_rates() -> Tuple[List[Dict[str, Any]], Dict[str, Dict[str, Any]]]:
 def _calc_equity(st: Dict[str, Any]) -> float:
     eq = float(st.get("cash_usd") or 0.0)
     for p in (st.get("positions") or {}).values():
-        eq += float(p.get("notional_usd") or 0.0) + float(p.get("funding_earned_usd") or 0.0)
+        cap = float(p.get("capital_usd") or p.get("notional_usd") or 0.0)
+        eq += cap + float(p.get("funding_earned_usd") or 0.0) + _position_basis_pnl(p)
     return round(eq, 4)
 
 
@@ -357,25 +484,33 @@ def _open_position(st: Dict[str, Any], row: Dict[str, Any], source: str = "AUTO"
     positions = st["positions"]
     if coin in positions:
         return None
-    cash = float(st.get("cash_usd") or 0.0)
-    notional = min(SLOT_USD, cash)
-    if notional < 50.0:
+    strat = str(row.get("strategy") or "SHORT_PERP")
+    if strat == "NO_HEDGE":
         return None
+    cash = float(st.get("cash_usd") or 0.0)
+    capital = min(SLOT_USD, cash)
+    if capital < 50.0:
+        return None
+    mult = _capital_multiplier(strat)
+    notional = round(capital / mult, 2)
     fee_side = float(row.get("fee_side_pct") or FEE_SIDE_PCT)
     entry_fee = round(notional * fee_side, 4)
-    st["cash_usd"] = round(cash - notional - entry_fee, 4)
+    st["cash_usd"] = round(cash - capital - entry_fee, 4)
     st["total_fees_usd"] = round(float(st.get("total_fees_usd") or 0.0) + entry_fee, 4)
     now = time.time()
-    strat = str(row.get("strategy") or "SHORT_PERP")
     strat_lbl = str(row.get("strategy_label") or "Short HL + Long Spot")
+    entry_basis = float(row.get("basis_pct") or 0.0) if _is_xexch(strat) else 0.0
     positions[coin] = {
         "coin": coin,
         "strategy": strat,
         "strategy_label": strat_lbl,
         "fee_side_pct": fee_side,
-        "notional_usd": round(notional, 2),
+        "capital_usd": round(capital, 2),
+        "notional_usd": notional,
         "entry_px": row["mark_px"],
         "cur_px": row["mark_px"],
+        "entry_basis_pct": entry_basis,
+        "cur_basis_pct": entry_basis,
         "entry_apy_pct": row["apy_pct"],
         "cur_apy_pct": row["apy_pct"],
         "cur_hl_apy_pct": row.get("hl_apy_pct", row["apy_pct"]),
@@ -390,7 +525,7 @@ def _open_position(st: Dict[str, Any], row: Dict[str, Any], source: str = "AUTO"
         "extreme_neg_ticks": 0,
         "source": source,
     }
-    return f"OPEN {coin} [{strat}] ${notional:.0f} @ {row['apy_pct']:.1f}% Net APY (fee ${entry_fee:.2f})"
+    return f"OPEN {coin} [{strat}] ${capital:.0f} cap (${notional:.0f} ntl) @ {row['apy_pct']:.1f}% Net APY (fee ${entry_fee:.2f})"
 
 
 def _hl_side(strategy: str) -> str:
@@ -408,26 +543,30 @@ def _close_position(st: Dict[str, Any], coin: str, reason: str) -> Optional[Dict
     if not pos:
         return None
     now = time.time()
+    capital = float(pos.get("capital_usd") or pos.get("notional_usd") or 0.0)
     notional = float(pos.get("notional_usd") or 0.0)
     earned = float(pos.get("funding_earned_usd") or 0.0)
+    basis_pnl = _position_basis_pnl(pos)
     entry_fee = float(pos.get("entry_fee_usd") or 0.0)
     fee_side = float(pos.get("fee_side_pct") or FEE_SIDE_PCT)
     exit_fee = round(notional * fee_side, 4)
-    net_pnl = round(earned - entry_fee - exit_fee, 4)
-    st["cash_usd"] = round(float(st.get("cash_usd") or 0.0) + notional + earned - exit_fee, 4)
+    net_pnl = round(earned + basis_pnl - entry_fee - exit_fee, 4)
+    st["cash_usd"] = round(float(st.get("cash_usd") or 0.0) + capital + earned + basis_pnl - exit_fee, 4)
     st["total_fees_usd"] = round(float(st.get("total_fees_usd") or 0.0) + exit_fee, 4)
     hold_h = max(0.01, (now - float(pos.get("entry_ts") or now)) / 3600.0)
-    realized_apy = round((net_pnl / notional) * (8760.0 / hold_h) * 100.0, 1) if notional > 0 else 0.0
+    realized_apy = round((net_pnl / capital) * (8760.0 / hold_h) * 100.0, 1) if capital > 0 else 0.0
     rec = {
         "coin": coin,
         "strategy": pos.get("strategy") or "SHORT_PERP",
         "strategy_label": pos.get("strategy_label") or "Short HL + Long Spot",
+        "capital_usd": round(capital, 2),
         "notional_usd": round(notional, 2),
         "entry_time": pos.get("entry_time") or "",
         "exit_time": _now_iso(),
         "exit_ts": now,
         "hold_hours": round(hold_h, 1),
         "funding_earned_usd": round(earned, 4),
+        "basis_pnl_usd": round(basis_pnl, 4),
         "fees_usd": round(entry_fee + exit_fee, 4),
         "pnl_usd": round(net_pnl, 4),
         "realized_apy_pct": realized_apy,
@@ -480,6 +619,12 @@ def scan_once(include_xexch: bool = False) -> Dict[str, Any]:
                     pos["cur_hl_apy_pct"] = r["hl_apy_pct"]
                     pos["cur_bin_apy_pct"] = r["bin_apy_pct"]
                     pos["cur_funding_1h_pct"] = r["funding_1h_pct"]
+                    if _is_xexch(pos.get("strategy") or ""):
+                        pos["cur_basis_pct"] = _calc_xexch_basis_pct(
+                            pos.get("strategy") or "",
+                            float(r.get("mark_px") or 0.0),
+                            r.get("bin_px"),
+                        )
                 net_1h, cur_apy = _position_live_rate(pos, r)
                 pos["cur_apy_pct"] = cur_apy
 
@@ -521,7 +666,10 @@ def scan_once(include_xexch: bool = False) -> Dict[str, Any]:
             prev_streaks = st.get("entry_streaks") or {}
             new_streaks: Dict[str, int] = {}
             for r in rows:
-                req_apy = ENTRY_MIN_APY_XEXCH_PCT if str(r.get("strategy") or "") == "XEXCH_LONG_HL" else ENTRY_MIN_APY_PCT
+                strat_r = str(r.get("strategy") or "")
+                req_apy = ENTRY_MIN_APY_XEXCH_PCT if _is_xexch(strat_r) else ENTRY_MIN_APY_PCT
+                if _is_xexch(strat_r) and float(r.get("basis_pct") or 0.0) < MAX_ADVERSE_BASIS_PCT:
+                    continue
                 if r["apy_pct"] >= req_apy:
                     c = r["coin"]
                     new_streaks[c] = int(prev_streaks.get(c) or 0) + 1
@@ -532,8 +680,11 @@ def scan_once(include_xexch: bool = False) -> Dict[str, Any]:
                 for r in rows:
                     if r["apy_pct"] < ENTRY_MIN_APY_PCT:
                         break
-                    req_apy = ENTRY_MIN_APY_XEXCH_PCT if str(r.get("strategy") or "") == "XEXCH_LONG_HL" else ENTRY_MIN_APY_PCT
+                    strat_r = str(r.get("strategy") or "")
+                    req_apy = ENTRY_MIN_APY_XEXCH_PCT if _is_xexch(strat_r) else ENTRY_MIN_APY_PCT
                     if r["apy_pct"] < req_apy:
+                        continue
+                    if _is_xexch(strat_r) and float(r.get("basis_pct") or 0.0) < MAX_ADVERSE_BASIS_PCT:
                         continue
                     coin = r["coin"]
                     if coin in st["positions"]:
@@ -755,19 +906,23 @@ def get_payload() -> Dict[str, Any]:
         deployed = 0.0
         for p in (st.get("positions") or {}).values():
             hold_h = max(0.0, (now - float(p.get("entry_ts") or now)) / 3600.0)
+            capital = float(p.get("capital_usd") or p.get("notional_usd") or 0.0)
             notional = float(p.get("notional_usd") or 0.0)
             earned = float(p.get("funding_earned_usd") or 0.0)
+            basis_pnl = _position_basis_pnl(p)
             fee_side = float(p.get("fee_side_pct") or FEE_SIDE_PCT)
             fee_est = float(p.get("entry_fee_usd") or 0.0) + round(notional * fee_side, 4)
-            deployed += notional
-            weighted_apy_num += notional * float(p.get("cur_apy_pct") or 0.0)
+            deployed += capital
+            weighted_apy_num += capital * float(p.get("cur_apy_pct") or 0.0)
             open_list.append({
                 "strategy": p.get("strategy") or "SHORT_PERP",
                 "strategy_label": p.get("strategy_label") or "Short HL + Long Spot",
                 **p,
+                "capital_usd": round(capital, 2),
+                "basis_pnl_usd": round(basis_pnl, 4),
                 "hold_hours": round(hold_h, 1),
                 "funding_earned_usd": round(earned, 4),
-                "net_after_fees_usd": round(earned - fee_est, 4),
+                "net_after_fees_usd": round(earned + basis_pnl - fee_est, 4),
             })
         open_list.sort(key=lambda x: -float(x.get("cur_apy_pct") or 0.0))
         closed = st.get("closed_trades") or []
@@ -853,24 +1008,28 @@ def action_open(coin: str) -> Dict[str, Any]:
         positions = st.setdefault("positions", {})
         if c in positions:
             pos = positions[c]
+            cur_cap = float(pos.get("capital_usd") or pos.get("notional_usd") or 0.0)
             cur_not = float(pos.get("notional_usd") or 0.0)
-            if cur_not >= MAX_PER_COIN_USD - 0.01:
+            if cur_cap >= MAX_PER_COIN_USD - 0.01:
                 return {"ok": False, "error": f"Max allocation of ${MAX_PER_COIN_USD:.0f} reached for {c}"}
             cash = float(st.get("cash_usd") or 0.0)
-            add_usd = round(min(SLOT_USD, MAX_PER_COIN_USD - cur_not, cash), 2)
-            if add_usd < 50.0:
+            add_cap = round(min(SLOT_USD, MAX_PER_COIN_USD - cur_cap, cash), 2)
+            if add_cap < 50.0:
                 return {"ok": False, "error": f"Insufficient cash to add to {c} (cash ${cash:.2f})"}
+            mult = _capital_multiplier(pos.get("strategy") or "SHORT_PERP")
+            add_not = round(add_cap / mult, 2)
             fee_side = float(pos.get("fee_side_pct") or FEE_SIDE_PCT)
-            add_fee = round(add_usd * fee_side, 4)
-            st["cash_usd"] = round(cash - add_usd - add_fee, 4)
+            add_fee = round(add_not * fee_side, 4)
+            st["cash_usd"] = round(cash - add_cap - add_fee, 4)
             st["total_fees_usd"] = round(float(st.get("total_fees_usd") or 0.0) + add_fee, 4)
-            pos["notional_usd"] = round(cur_not + add_usd, 2)
+            pos["capital_usd"] = round(cur_cap + add_cap, 2)
+            pos["notional_usd"] = round(cur_not + add_not, 2)
             pos["entry_fee_usd"] = round(float(pos.get("entry_fee_usd") or 0.0) + add_fee, 4)
             pos["source"] = "MANUAL"
             _save_state(st)
             return {
                 "ok": True,
-                "message": f"Added +${add_usd:.0f} to {c} (total ${pos['notional_usd']:.0f}, fee ${add_fee:.2f})",
+                "message": f"Added +${add_cap:.0f} cap (+${add_not:.0f} ntl) to {c} (total ${pos['capital_usd']:.0f}, fee ${add_fee:.2f})",
                 "state": get_payload(),
             }
         row = next((r for r in (st.get("market_rates") or []) if r.get("coin") == c), None)
@@ -939,14 +1098,15 @@ def _print_report(payload: Dict[str, Any], top_n: int = 12) -> None:
     print("=" * 86)
 
     rates = payload.get("market_rates") or []
-    print(f"\nTop {min(top_n, len(rates))} Hyperliquid + Binance Delta-Neutral Opportunities:")
-    print(f"{'COIN':<8} {'NET APY':>9} {'HL APY':>9} {'BIN APY':>9} {'VOL24H':>8} {'OI':>8}  STRATEGY")
-    print("-" * 86)
+    print(f"\nTop {min(top_n, len(rates))} Hyperliquid + Binance Delta-Neutral Opportunities (Capital-Adjusted Net APY):")
+    print(f"{'COIN':<8} {'NET APY':>9} {'HL APY':>9} {'BIN APY':>9} {'BASIS':>7} {'VOL24H':>8} {'OI':>8}  STRATEGY")
+    print("-" * 96)
     for r in rates[:top_n]:
         bin_s = f"{r['bin_apy_pct']:+.1f}%" if r.get("bin_apy_pct") is not None else "n/a"
+        bas_s = f"{r['basis_pct']:+.2f}%" if _is_xexch(r.get("strategy") or "") else "  n/a"
         print(
             f"{r['coin']:<8} {r['apy_pct']:>+8.1f}% {r['hl_apy_pct']:>+8.1f}% {bin_s:>9} "
-            f"${r['vol_24h_m']:>6.1f}M ${r['oi_m']:>6.1f}M  {r['strategy_label']}"
+            f"{bas_s:>7} ${r['vol_24h_m']:>6.1f}M ${r['oi_m']:>6.1f}M  {r['strategy_label']}"
         )
 
     xexch = payload.get("xexch_scanner") or []
